@@ -3,10 +3,12 @@ package main
 import (
 	"log"
 	"net/http"
-	"os"
 
-	"github.com/gorilla/mux"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/joho/godotenv"
+	"github.com/premveer/whatsapp-mini/internal/config"
+	"github.com/premveer/whatsapp-mini/internal/database"
 	"github.com/rs/cors"
 )
 
@@ -16,11 +18,28 @@ func main() {
 		log.Println("No .env file found")
 	}
 
+	// Load configuration
+	cfg := config.Load()
+
+	// Initialize database connection
+	db, err := database.New(cfg.Database)
+	if err != nil {
+		log.Fatalf("Failed to initialize database: %v", err)
+	}
+	defer db.Close()
+
+	log.Println("Successfully connected to the database")
+
 	// Initialize router
-	router := mux.NewRouter()
+	router := chi.NewRouter()
+
+	// Middlewares
+	router.Use(middleware.RequestID)
+	router.Use(middleware.Logger)
+	router.Use(middleware.Recoverer)
 
 	// Health check endpoint
-	router.HandleFunc("/health", healthCheckHandler).Methods("GET")
+	router.Get("/health", healthCheckHandler)
 
 	// Setup CORS
 	c := cors.New(cors.Options{
@@ -32,14 +51,8 @@ func main() {
 
 	handler := c.Handler(router)
 
-	// Get port from environment or use default
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-
-	log.Printf("Server starting on port %s", port)
-	if err := http.ListenAndServe(":"+port, handler); err != nil {
+	log.Printf("Server starting on port %s", cfg.Server.Port)
+	if err := http.ListenAndServe(":"+cfg.Server.Port, handler); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -49,4 +62,3 @@ func healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status":"ok","message":"Server is running"}`))
 }
-

@@ -3,11 +3,11 @@ package models
 import "time"
 
 type Message struct {
-	MessageId       string
-	ClientMessageId string
-	ConversationId  string
-	SenderId        string
-	ReceiverId      string
+	MessageID       string
+	ClientMessageID string
+	ConversationID  string
+	SenderID        string
+	ReceiverID      string
 	Content         string
 	CreatedAt       time.Time
 }

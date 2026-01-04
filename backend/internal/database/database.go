@@ -1,34 +1,54 @@
 package database
 
 import (
-	"database/sql"
+	"context"
 	"fmt"
+	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/premveer/whatsapp-mini/internal/config"
 )
 
 type Database struct {
-	DB *sql.DB
+	Pool *pgxpool.Pool
 }
 
-func New(host, port, user, password, dbname, sslmode string) (*Database, error) {
+func New(cfg config.DatabaseConfig) (*Database, error) {
 	connStr := fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		host, port, user, password, dbname, sslmode,
+		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.DBName, cfg.SSLMode,
 	)
 
-	db, err := sql.Open("postgres", connStr)
+	poolConfig, err := pgxpool.ParseConfig(connStr)
 	if err != nil {
-		return nil, fmt.Errorf("error opening database: %w", err)
+		return nil, fmt.Errorf("error parsing pool config: %w", err)
 	}
 
-	if err := db.Ping(); err != nil {
+	poolConfig.MaxConns = int32(cfg.MaxOpenConns)
+	poolConfig.MinConns = int32(cfg.MaxIdleConns) // Using MaxIdleConns as MinConns for pgxpool
+
+	if duration, err := time.ParseDuration(cfg.MaxLifeTime); err == nil {
+		poolConfig.MaxConnLifetime = duration
+	}
+	if duration, err := time.ParseDuration(cfg.MaxIdleTime); err == nil {
+		poolConfig.MaxConnIdleTime = duration
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		return nil, fmt.Errorf("error creating database pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("error connecting to database: %w", err)
 	}
 
-	return &Database{DB: db}, nil
+	return &Database{Pool: pool}, nil
 }
 
-func (d *Database) Close() error {
-	return d.DB.Close()
+func (d *Database) Close() {
+	d.Pool.Close()
 }
