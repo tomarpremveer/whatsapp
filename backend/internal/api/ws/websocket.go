@@ -1,6 +1,8 @@
 package ws
 
 import (
+	"context"
+	"encoding/json"
 	"log"
 	"net/http"
 	"sync"
@@ -16,87 +18,56 @@ var upgrader = websocket.Upgrader{
 }
 
 const (
-	pongWait   = 60 * time.Second // how long server waits for pong
-	pingPeriod = 54 * time.Second // how often server sends ping
+	pongWait   = 60 * time.Second
+	pingPeriod = 54 * time.Second
 )
 
-// Thread-safe user registry
-var (
-	userRegistry = make(map[string]chan []byte)
+// WSMessage represents the envelope for all WebSocket messages
+type WSMessage struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// HandlerFunc is the signature for message handlers
+type HandlerFunc func(ctx context.Context, wsHandler *WsHandler, senderID string, payload json.RawMessage) error
+
+type WsHandler struct {
+	userRegistry map[string]chan []byte
 	registryMu   sync.RWMutex
-)
+	handlers     map[string]HandlerFunc
+}
 
-func readPump(conn *websocket.Conn, send chan []byte, userId string) {
-	defer func() {
-		conn.Close()
-		// Remove user from registry on disconnect
-		registryMu.Lock()
-		delete(userRegistry, userId)
-		registryMu.Unlock()
-	}()
-
-	// Set max message size (increased to 4KB)
-	conn.SetReadLimit(4096)
-
-	// If we don’t receive a pong in 60s → connection is dead
-	conn.SetReadDeadline(time.Now().Add(pongWait))
-
-	// When pong is received → extend the deadline
-	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
-	})
-
-	for {
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("error: %v", err)
-			}
-			break
-		}
-
-		log.Printf("Received from %s: %s", userId, msg)
-
-		// Echo: send message to the writePump via channel
-		send <- msg
+func NewWsHandler() *WsHandler {
+	return &WsHandler{
+		userRegistry: make(map[string]chan []byte),
+		handlers:     make(map[string]HandlerFunc),
 	}
 }
 
-func writePump(conn *websocket.Conn, send chan []byte) {
-	ticker := time.NewTicker(pingPeriod)
-	defer func() {
-		ticker.Stop()
-		conn.Close()
-	}()
+// Register adds a handler for a specific message type
+func (wsHandler *WsHandler) Register(messageType string, handler HandlerFunc) {
+	wsHandler.handlers[messageType] = handler
+}
 
-	for {
+// SendToUser attempts to send a message to a connected user
+func (wsHandler *WsHandler) SendToUser(userID string, message []byte) bool {
+	wsHandler.registryMu.RLock()
+	receiverChan, ok := wsHandler.userRegistry[userID]
+	wsHandler.registryMu.RUnlock()
+
+	if ok {
 		select {
-		case message, ok := <-send:
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if !ok {
-				// The hub closed the channel.
-				conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			// Write the message to the peer
-			log.Println("the message received is", message)
-			if err := conn.WriteMessage(websocket.TextMessage, message); err != nil {
-				return
-			}
-
-		case <-ticker.C:
-			// Send ping
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
+		case receiverChan <- message:
+			return true
+		default:
+			log.Printf("Receiver %s channel full", userID)
+			return false
 		}
 	}
+	return false
 }
 
-func Handler(w http.ResponseWriter, r *http.Request) {
+func (wsHandler *WsHandler) Handler(w http.ResponseWriter, r *http.Request) {
 	userId := r.URL.Query().Get("userId")
 
 	if userId == "" {
@@ -111,17 +82,86 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create a channel for sending messages
 	send := make(chan []byte, 256)
 
-	// Register user
-	registryMu.Lock()
-	userRegistry[userId] = send
-	registryMu.Unlock()
+	wsHandler.registryMu.Lock()
+	wsHandler.userRegistry[userId] = send
+	wsHandler.registryMu.Unlock()
 
-	log.Printf("User parsed connected: userId=%s", userId)
+	log.Printf("User connected: userId=%s", userId)
 
-	// Start goroutines
-	go writePump(conn, send)
-	go readPump(conn, send, userId)
+	go wsHandler.writePump(conn, send)
+	go wsHandler.readPump(conn, send, userId)
+}
+
+func (wsHandler *WsHandler) readPump(conn *websocket.Conn, send chan []byte, userId string) {
+	defer func() {
+		conn.Close()
+		wsHandler.registryMu.Lock()
+		delete(wsHandler.userRegistry, userId)
+		wsHandler.registryMu.Unlock()
+	}()
+
+	conn.SetReadLimit(4096)
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+
+	for {
+		_, r, err := conn.NextReader()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				log.Printf("error: %v", err)
+			}
+			break
+		}
+
+		// Decode generic envelope
+		var msg WSMessage
+		if err := json.NewDecoder(r).Decode(&msg); err != nil {
+			log.Printf("Decode error: %v", err)
+			continue
+		}
+
+		// Find and execute handler
+		if handler, ok := wsHandler.handlers[msg.Type]; ok {
+			ctx := context.Background()
+			if err := handler(ctx, wsHandler, userId, msg.Payload); err != nil {
+				log.Printf("Error handling message type '%s': %v", msg.Type, err)
+			}
+		} else {
+			log.Printf("No handler for message type: %s", msg.Type)
+		}
+	}
+}
+
+func (wsHandler *WsHandler) writePump(conn *websocket.Conn, send chan []byte) {
+	ticker := time.NewTicker(pingPeriod)
+	defer func() {
+		ticker.Stop()
+		conn.Close()
+	}()
+
+	for {
+		select {
+		case message, ok := <-send:
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if !ok {
+				conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+
+			if err := conn.WriteMessage(websocket.TextMessage, message); err != nil {
+				return
+			}
+
+		case <-ticker.C:
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
 }
